@@ -2,9 +2,9 @@
 // @name         烟草商城汇率助手
 // @name:en      Tobacco Shop CNY Price Converter
 // @namespace    http://tampermonkey.net/
-// @version      1.0.1
-// @description  在春日商事、70Cigars、PIPEUNCLE 的商品价格旁显示人民币参考价，并在烟丝详情页显示克价；汇率来自接口盒子（阿里云社区文章），按自然日缓存，一天只请求一次
-// @description:en Show CNY reference prices on Kasuga, 70Cigars and PIPEUNCLE, plus price per gram on loose tobacco detail pages; exchange rate is cached per day to avoid repeated requests
+// @version      1.0.2
+// @description  在春日商事、70Cigars、PIPEUNCLE 的商品价格旁显示人民币参考价，烟丝详情页显示克价，春日商事订单详情显示单价；汇率来自接口盒子，按自然日缓存，一天只请求一次
+// @description:en Show CNY reference prices on Kasuga, 70Cigars and PIPEUNCLE, price per gram on loose tobacco detail pages, and unit prices on Kasuga order details; exchange rate is cached per day
 // @author       itodouble
 // @match        https://kasugashoji.net/*
 // @match        https://www.kasugashoji.net/*
@@ -55,8 +55,8 @@
     ].join(',');
 
     const PRICE_PATTERNS = {
-        // $12.34 / USD $12.34
-        USD: /^(?:USD\s*)?\$\s*([\d,]+(?:\.\d+)?)$/i,
+        // $12.34 / USD $12.34 / US$12.34
+        USD: /^(?:US\s*\$|USD\s*\$?|\$)\s*([\d,]+(?:\.\d+)?)$/i,
         // 9,980円 / ¥9,980
         JPY: /^(?:[¥￥]\s*([\d,]+(?:\.\d+)?)|([\d,]+(?:\.\d+)?)\s*円)$/
     };
@@ -450,6 +450,42 @@
         });
     }
 
+    /**
+     * 70Cigars 新版主题把「US$」和金额拆成了两个元素
+     * （.block-price__amount > .block-price__currency + .block-price__value），
+     * 纯文本扫描识别不到，这里按价格元素补一个换算值。
+     */
+    function syncCigarsPriceChips() {
+        if (!state.entry || state.site.key !== 'cigars') return;
+
+        document.querySelectorAll('block-price .block-price__amount').forEach(function (el) {
+            const next = el.nextElementSibling;
+            const chip = next && next.classList.contains('tm-cny-price') ? next : null;
+
+            if (!isVisible(el)) {
+                if (chip) chip.remove();
+                return;
+            }
+
+            const amount = parsePrice(el.textContent, 'USD');
+            if (amount == null) {
+                if (chip) chip.remove();
+                return;
+            }
+
+            if (!chip) {
+                el.insertAdjacentElement('afterend', createConversion(amount));
+                return;
+            }
+
+            if (Number(chip.dataset.amount) !== amount) {
+                chip.replaceWith(createConversion(amount));
+            } else {
+                chip.title = buildTitle();
+            }
+        });
+    }
+
     /* ------------------------------------------------------------------ *
      * 克价（只处理商品详情页）
      * ------------------------------------------------------------------ */
@@ -594,8 +630,12 @@
         }
     }
 
+    function getCigarsPicker() {
+        return document.querySelector('block-variant-picker, kit-variant-picker');
+    }
+
     function getCigarsVariantData() {
-        const picker = document.querySelector('block-variant-picker');
+        const picker = getCigarsPicker();
         if (!picker) return null;
 
         const radio = picker.querySelector('input[type="radio"]:checked') ||
@@ -607,7 +647,9 @@
         if (!script) return { title: title };
 
         try {
-            const variants = JSON.parse(script.textContent);
+            const data = JSON.parse(script.textContent);
+            // 旧版主题给的是全部规格数组，新版 kit-variant-picker 只给当前规格
+            const variants = Array.isArray(data) ? data : [data];
             const current = variants.find(function (item) {
                 return item.title === title || item.option1 === title;
             });
@@ -634,10 +676,19 @@
         const variant = getCigarsVariantData();
 
         if (variant) {
-            // 售罄规格页面不会更新价格，继续算克价会用到上一个规格的价格
-            if (variant.available === false) return null;
+            const priceAmount = isFinite(variant.price) && variant.price > 0 ? variant.price : null;
 
-            const picker = document.querySelector('block-variant-picker');
+            // 旧版主题切到售罄规格时页面价格不会更新，继续算克价会用错价格；
+            // 新版主题会同步价格，只要页面价格和规格价一致就可以正常显示。
+            if (variant.available === false) {
+                const displayed = readPriceAmount(getPriceElement());
+                if (priceAmount == null || displayed == null ||
+                    Math.abs(displayed - priceAmount) > 0.02) {
+                    return null;
+                }
+            }
+
+            const picker = getCigarsPicker();
             const radio = picker && (picker.querySelector('input[type="radio"]:checked') ||
                 picker.querySelector('input[type="radio"]'));
             let text = variant.title;
@@ -654,7 +705,7 @@
                     grams: parsed.grams,
                     text: text,
                     source: '规格',
-                    priceAmount: isFinite(variant.price) && variant.price > 0 ? variant.price : null
+                    priceAmount: priceAmount
                 };
             }
         }
@@ -760,7 +811,9 @@
             if (!block) return null;
             return block.querySelector('.block-price__sale .product__price span[aria-hidden="true"]') ||
                 block.querySelector('.block-price__regular .product__price span[aria-hidden="true"]') ||
-                block.querySelector('.product__price span[aria-hidden="true"]');
+                block.querySelector('.product__price span[aria-hidden="true"]') ||
+                block.querySelector('.block-price__sale .block-price__amount') ||
+                block.querySelector('.block-price__amount');
         }
 
         if (state.site.key === 'pipeuncle') {
@@ -888,6 +941,85 @@
     }
 
     /* ------------------------------------------------------------------ *
+     * 订单详情单价（春日商事会员中心）
+     * ------------------------------------------------------------------ */
+
+    // 订单详情表只给「合计」，这里按「合计 ÷ 数量」补一个单价。
+    function formatJpy(value) {
+        const rounded = Math.round(value * 100) / 100;
+        return rounded.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) + '円';
+    }
+
+    function readOrderQuantity(row) {
+        const qtyEl = row.querySelector('.product-quantity');
+        if (!qtyEl) return 1;
+        const match = cleanText(qtyEl.textContent).match(/(\d+)/);
+        return match ? Number(match[1]) : 1;
+    }
+
+    function buildOrderUnitTitle(total, quantity, unit, unitCny) {
+        return [
+            '单价 = 合计 ÷ 数量',
+            '合计：' + formatJpy(total) + ' ÷ ' + quantity + ' 件',
+            '单价：' + formatJpy(unit),
+            '人民币单价：≈ ¥' + formatMoney(unitCny),
+            '',
+            buildTitle()
+        ].join('\n');
+    }
+
+    function syncOrderUnitPrices() {
+        if (!state.entry || state.site.key !== 'kasuga') return;
+
+        const rows = document.querySelectorAll('.woocommerce-table--order-details tbody tr');
+
+        rows.forEach(function (row) {
+            const totalEl = row.querySelector('.product-total .woocommerce-Price-amount');
+            const cell = totalEl ? totalEl.closest('.product-total') : null;
+            const existing = cell ? cell.querySelector('.tm-unit-price') : null;
+
+            const total = totalEl ? parsePrice(totalEl.textContent, 'JPY') : null;
+            const quantity = readOrderQuantity(row);
+
+            if (!cell || total == null || !(quantity > 0)) {
+                if (existing) existing.remove();
+                return;
+            }
+
+            const unit = total / quantity;
+            if (!(unit > 0)) {
+                if (existing) existing.remove();
+                return;
+            }
+
+            const unitCny = unit * state.entry.rate;
+            const text = '单价 ' + formatJpy(unit) + ' ≈ ¥' + formatMoney(unitCny);
+
+            let el = existing;
+            if (!el) {
+                el = document.createElement('span');
+                el.className = 'tm-unit-price';
+                // 里面的「円」不再参与通用换算，避免重复插入
+                el.setAttribute('data-tm-ignore', '');
+                cell.appendChild(el);
+            }
+
+            if (el.dataset.text !== text) {
+                el.textContent = '';
+                el.appendChild(document.createTextNode('单价 ' + formatJpy(unit) + ' '));
+                const cny = document.createElement('span');
+                cny.className = 'tm-unit-price-cny';
+                cny.textContent = '≈ ¥' + formatMoney(unitCny);
+                el.appendChild(cny);
+                el.dataset.text = text;
+            }
+
+            const title = buildOrderUnitTitle(total, quantity, unit, unitCny);
+            if (el.title !== title) el.title = title;
+        });
+    }
+
+    /* ------------------------------------------------------------------ *
      * 状态条
      * ------------------------------------------------------------------ */
 
@@ -963,6 +1095,8 @@
 
         if (state.site.key === 'pipeuncle') syncPipeuncleEstimates();
         syncGramPrice();
+        syncOrderUnitPrices();
+        syncCigarsPriceChips();
         ensureBadge();
     }
 
@@ -1009,6 +1143,8 @@
             scan(document.body);
             if (state.site.key === 'pipeuncle') syncPipeuncleEstimates();
             syncGramPrice();
+            syncOrderUnitPrices();
+            syncCigarsPriceChips();
             updateBadge();
             startObserver();
             startGramWatcher();
@@ -1110,6 +1246,20 @@
             '  white-space: nowrap;',
             '  cursor: help;',
             '}',
+            '.tm-unit-price {',
+            '  display: block;',
+            '  margin-top: 3px;',
+            '  font-size: .78em;',
+            '  font-weight: 500;',
+            '  line-height: 1.5;',
+            '  color: #6b7280;',
+            '  white-space: nowrap;',
+            '  cursor: help;',
+            '}',
+            '.tm-unit-price-cny {',
+            '  color: #0b8a4b;',
+            '  font-weight: 600;',
+            '}',
             '#tm-rate-badge {',
             '  position: fixed;',
             '  right: 12px;',
@@ -1165,6 +1315,8 @@
         scan(document.body);
         if (state.site.key === 'pipeuncle') syncPipeuncleEstimates();
         syncGramPrice();
+        syncOrderUnitPrices();
+        syncCigarsPriceChips();
         updateBadge();
         startObserver();
         startGramWatcher();
